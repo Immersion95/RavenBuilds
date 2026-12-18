@@ -45,34 +45,57 @@ jobs:
           git -C eden submodule update --init --recursive
           git -C eden log -1 --oneline
 
-      - name: Install LLVM 22.1.8
+      - name: Install LLVM 23.1.7
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $version = '22.1.8'
-          $installer = Join-Path $env:RUNNER_TEMP "LLVM-$version-win64.exe"
+          # Eden issue #4975: Clang 22 fails compiling common:input on Windows/MSVC.
+          # 23.1.7 has an official Windows x64 package. Use an isolated toolchain.
+          $version = '23.1.7'
+          $package = "clang+llvm-$version-x86_64-pc-windows-msvc.tar.xz"
+          $archive = Join-Path $env:RUNNER_TEMP $package
           $llvmRoot = Join-Path $env:RUNNER_TEMP "llvm-$version"
-          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/LLVM-$version-win64.exe"
-          Invoke-WebRequest -Uri $url -OutFile $installer
-          $expectedHash = '16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c'
-          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne $expectedHash) { throw 'LLVM installer SHA256 mismatch.' }
-          $process = Start-Process -FilePath $installer -ArgumentList "/S /D=$llvmRoot" -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "LLVM installation failed: $($process.ExitCode)" }
-          $llvmBin = Join-Path $llvmRoot 'bin'
-          foreach ($tool in @('clang-cl.exe', 'clang-scan-deps.exe', 'lld-link.exe')) {
-            if (!(Test-Path (Join-Path $llvmBin $tool))) { throw "LLVM tool not found: $tool" }
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = 'application/vnd.github+json'
+            'User-Agent' = 'RavenBuilds'
           }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/llvm/llvm-project/releases/tags/llvmorg-$version" -Headers $headers
+          if ($release.tag_name -ne "llvmorg-$version" -or $release.draft -or $release.prerelease) { throw 'Unexpected LLVM release.' }
+          $assets = @($release.assets | Where-Object { $_.name -ceq $package })
+          if ($assets.Count -ne 1 -or $assets[0].digest -notmatch '^sha256:[0-9a-f]{64}$') { throw 'Official LLVM x64 release asset or SHA256 is missing.' }
+          $expectedHash = $assets[0].digest.Substring(7)
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/clang%2Bllvm-$version-x86_64-pc-windows-msvc.tar.xz"
+          Write-Host "LLVM $version x64: expected SHA256 $expectedHash"
+          curl.exe --fail --location --retry 3 --retry-delay 5 --output $archive $url
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expectedHash) { throw 'LLVM archive SHA256 mismatch.' }
+          New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+          tar.exe -xf $archive -C $llvmRoot
+          $roots = @($llvmRoot) + @(Get-ChildItem -LiteralPath $llvmRoot -Directory | ForEach-Object { $_.FullName })
+          $bins = @($roots | ForEach-Object { Join-Path $_ 'bin' } | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'clang-cl.exe') })
+          if ($bins.Count -ne 1) { throw 'Could not identify the extracted LLVM bin directory.' }
+          $llvmBin = $bins[0]
+          foreach ($tool in @('clang.exe', 'clang-cl.exe', 'clang-scan-deps.exe', 'lld-link.exe')) {
+            if (!(Test-Path -LiteralPath (Join-Path $llvmBin $tool))) { throw "LLVM tool not found: $tool" }
+          }
+          $versionOutput = (& (Join-Path $llvmBin 'clang-cl.exe') --version) -join "`n"
+          Write-Host $versionOutput
+          if ($versionOutput -notmatch 'clang version 23\.1\.7(?:\s|$)') { throw 'Unexpected extracted Clang version.' }
           "LLVM_BIN=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          Remove-Item $installer
+          Remove-Item -LiteralPath $archive
 
       - name: Install CMake and Ninja
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          python -m pip install 'cmake>=4.4,<5' ninja
+          python -m pip install 'cmake==4.5.1' 'ninja==1.13.2'
           $cmakeBin = (python -c "import cmake; print(cmake.CMAKE_BIN_DIR)").Trim()
           $ninjaBin = (python -c "import ninja; print(ninja.BIN_DIR)").Trim()
+          "CMAKE_BIN=$cmakeBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "NINJA_BIN=$ninjaBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $cmakeBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           $ninjaBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
@@ -94,27 +117,33 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           . .\tools\windows\load-msvc-env.ps1
-          # Restore the pinned LLVM path after loading the Visual Studio environment.
-          $env:Path = "$env:LLVM_BIN;$env:Path"
+          # Restore pinned build tools after loading the Visual Studio environment.
+          $env:Path = "$env:LLVM_BIN;$env:CMAKE_BIN;$env:NINJA_BIN;$env:Path"
           $clang = Join-Path $env:LLVM_BIN 'clang-cl.exe'
           $versionOutput = (& $clang --version) -join "`n"
           Write-Host $versionOutput
-          if ($versionOutput -notmatch 'clang version 22\.1\.8(?:\s|$)') { throw 'Unexpected Clang version.' }
+          if ($versionOutput -notmatch 'clang version 23\.1\.7(?:\s|$)') { throw 'Unexpected Clang version.' }
           # Check the MSVC standard library before configuring the full project.
           $probe = Join-Path $env:RUNNER_TEMP 'llvm-stl-check.cpp'
           @'
-          #include <vector>
-          int main() { std::vector<int> v{0}; return v[0]; }
+          #include <string>
+          #include <unordered_map>
+          int main() { const std::string s = "null"; std::unordered_map<std::string, int> m; return s != "null" || !m.emplace(s, 1).second; }
           '@ | Set-Content -Encoding ascii $probe
-          & $clang /nologo /std:c++20 /c $probe "/Fo$env:RUNNER_TEMP\llvm-stl-check.obj"
-          cmake --version
-          ninja --version
+          & $clang /nologo /std:c++latest /c $probe "/Fo$env:RUNNER_TEMP\llvm-stl-check.obj"
+          $cmake = Join-Path $env:CMAKE_BIN 'cmake.exe'
+          $ninja = Join-Path $env:NINJA_BIN 'ninja.exe'
+          $cmakeVersion = (& $cmake --version) -join "`n"
+          $ninjaVersion = (& $ninja --version) -join "`n"
+          Write-Host $cmakeVersion
+          Write-Host "Ninja version $ninjaVersion"
+          if ($cmakeVersion -notmatch 'cmake version 4\.5\.1(?:\s|$)' -or $ninjaVersion.Trim() -notmatch '^1\.13\.2(?:[.+-]|$)') { throw 'Unexpected CMake or Ninja version.' }
           # A transient CPM download timeout can mark configuration as failed even
           # if CPM's own retry succeeds. Retry configuration in the same runner,
           # retaining verified dependency downloads and all existing hash checks.
           $configureArgs = @(
             '-S', '.', '-B', 'build', '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-            "-DCMAKE_C_COMPILER=$clang", "-DCMAKE_CXX_COMPILER=$clang",
+            "-DCMAKE_C_COMPILER=$clang", "-DCMAKE_CXX_COMPILER=$clang", "-DCMAKE_MAKE_PROGRAM=$ninja",
             '-DYUZU_USE_BUNDLED_QT=ON', '-DBUILD_TESTING=OFF',
             '-DYUZU_TESTS=OFF', '-DDYNARMIC_TESTS=OFF'
           )
@@ -124,7 +153,7 @@ jobs:
             $previousNativePreference = $PSNativeCommandUseErrorActionPreference
             try {
               $PSNativeCommandUseErrorActionPreference = $false
-              & cmake @configureArgs 2>&1 | Tee-Object -FilePath $configureLog
+              & $cmake @configureArgs 2>&1 | Tee-Object -FilePath $configureLog
               $configureExit = $LASTEXITCODE
             } finally {
               $PSNativeCommandUseErrorActionPreference = $previousNativePreference
@@ -141,9 +170,21 @@ jobs:
             Write-Host '::warning::Dependency download timed out. Retrying configuration with the existing dependency cache.'
             Start-Sleep -Seconds (5 * $attempt)
           }
-          cmake --build build --parallel 2
+          # Verify the exact translation unit that failed before building everything.
+          # Ninja will build its real module dependencies; the subsequent build reuses them.
+          $inputTarget = 'src/common/CMakeFiles/common.dir/input.ixx.obj'
+          $targets = @(& $ninja -C build -t targets all)
+          if ($targets -match ('^' + [regex]::Escape($inputTarget) + ':')) {
+            Write-Host "Preflight: $inputTarget (Clang 23.1.7)"
+            & $cmake --build build --parallel 2 --target $inputTarget
+          } else {
+            Write-Host 'Preflight: common target (Clang 23.1.7)'
+            & $cmake --build build --parallel 2 --target common
+          }
+          Write-Host 'Preflight passed. Continuing full Eden build.'
+          & $cmake --build build --parallel 2
           if (!(Test-Path 'build/bin/eden.exe')) { throw 'eden.exe was not produced.' }
-          @("Source repository: https://git.eden-emu.dev/Immersion95/eden", "Source commit: $(git rev-parse HEAD)", 'Target: Windows x64 Release', 'Compiler: clang-cl 22.1.8') | Set-Content -Encoding utf8 build/bin/BUILD_INFO.txt
+          @("Source repository: https://git.eden-emu.dev/Immersion95/eden", "Source commit: $(git rev-parse HEAD)", 'Target: Windows x64 Release', 'Compiler: clang-cl 23.1.7') | Set-Content -Encoding utf8 build/bin/BUILD_INFO.txt
 
       - name: Upload Windows build
         uses: actions/upload-artifact@v4
