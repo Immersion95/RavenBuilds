@@ -109,7 +109,38 @@ jobs:
           & $clang /nologo /std:c++20 /c $probe "/Fo$env:RUNNER_TEMP\llvm-stl-check.obj"
           cmake --version
           ninja --version
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_COMPILER=$clang" "-DCMAKE_CXX_COMPILER=$clang" -DYUZU_USE_BUNDLED_QT=ON -DBUILD_TESTING=OFF -DYUZU_TESTS=OFF -DDYNARMIC_TESTS=OFF
+          # A transient CPM download timeout can mark configuration as failed even
+          # if CPM's own retry succeeds. Retry configuration in the same runner,
+          # retaining verified dependency downloads and all existing hash checks.
+          $configureArgs = @(
+            '-S', '.', '-B', 'build', '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+            "-DCMAKE_C_COMPILER=$clang", "-DCMAKE_CXX_COMPILER=$clang",
+            '-DYUZU_USE_BUNDLED_QT=ON', '-DBUILD_TESTING=OFF',
+            '-DYUZU_TESTS=OFF', '-DDYNARMIC_TESTS=OFF'
+          )
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            Write-Host "CMake configure attempt $attempt/3"
+            $configureLog = Join-Path $env:RUNNER_TEMP "eden-configure-$attempt.log"
+            $previousNativePreference = $PSNativeCommandUseErrorActionPreference
+            try {
+              $PSNativeCommandUseErrorActionPreference = $false
+              & cmake @configureArgs 2>&1 | Tee-Object -FilePath $configureLog
+              $configureExit = $LASTEXITCODE
+            } finally {
+              $PSNativeCommandUseErrorActionPreference = $previousNativePreference
+            }
+            if ($configureExit -eq 0) { break }
+            $configureOutput = Get-Content -LiteralPath $configureLog -Raw
+            $downloadTimeout = (
+              $configureOutput -match 'file DOWNLOAD cannot compute hash on failed download' -and
+              $configureOutput -match 'status:\s*\[28;'
+            )
+            if (-not $downloadTimeout -or $attempt -eq 3) {
+              throw "CMake configuration failed (exit $configureExit); see configure log above."
+            }
+            Write-Host '::warning::Dependency download timed out. Retrying configuration with the existing dependency cache.'
+            Start-Sleep -Seconds (5 * $attempt)
+          }
           cmake --build build --parallel 2
           if (!(Test-Path 'build/bin/eden.exe')) { throw 'eden.exe was not produced.' }
           @("Source repository: https://git.eden-emu.dev/Immersion95/eden", "Source commit: $(git rev-parse HEAD)", 'Target: Windows x64 Release', 'Compiler: clang-cl 22.1.8') | Set-Content -Encoding utf8 build/bin/BUILD_INFO.txt
